@@ -3,7 +3,7 @@
 
 #include "iptv.h"
 
-#define IPTVD_VERSION "1.1.0"
+#define IPTVD_VERSION "1.1.1"
 
 int  httpd_run(struct iptv_cfg *cfg);
 void httpd_stop(void);

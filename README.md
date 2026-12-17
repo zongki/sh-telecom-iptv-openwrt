@@ -94,6 +94,8 @@ cd package/sh-telecom-iptv
 T='src/log.c src/util.c src/crypto/md5.c src/crypto/aes.c -lpthread'
 gcc -std=gnu99 -Wall -Wextra -Isrc -o /tmp/reorder_test \
     test/reorder_test.c src/log.c src/util.c src/fcc.c -lpthread && /tmp/reorder_test
+gcc -std=gnu99 -Wall -Wextra -Isrc -o /tmp/relay_test \
+    test/relay_test.c src/log.c src/util.c src/fcc.c -lpthread && /tmp/relay_test
 gcc -std=gnu99 -Wall -Wextra -Isrc -o /tmp/json_test \
     test/json_test.c src/json.c src/util.c && /tmp/json_test
 gcc -std=gnu99 -Wall -Wextra -Isrc -o /tmp/auth_vector_test \
@@ -164,7 +166,10 @@ wan.85）为空则中继不启动；`port` 默认 4022；`rtp` auto/always/never
 | `/` | **Web 前端**（`/usr/share/sh-telecom-iptv/web/`，未安装时回退内建索引页） |
 
 慢客户端（4 MiB FIFO 溢出）会被踢掉而不是拖死组线程；
-`max_clients` 默认 20，沿用原项目的经验值。
+`max_clients` 默认 20，沿用原项目的经验值。客户端在组播无数据时
+断开，槽位 1 秒内释放（中继读取带对端存活检测，不依赖下个组播包
+到来）；组播连续 15 秒无数据则结束该组的全部客户端；槽位满时先
+回收已断开的客户端，仍然满才回 503。
 
 ## 相关项目
 
@@ -301,5 +306,16 @@ vod_halt）。行为细节：
       回退组播，序号无缝回切；协议见 `docs/rtp2httpd-reference.md`）
 - [x] 1.0 Web 前端（单文件 + mpegts.js 随包分发，
       直播/时移/点播/搜索/遥控器键盘）
-- [x] 1.1 AC-3→AAC 音频转码（本版。4K 台浏览器有声可调；
+- [x] 1.1 AC-3→AAC 音频转码（4K 台浏览器有声可调；
       ffmpeg 缺席自动回退直通，python xcode.py → C）
+- [x] 1.1.1 加固：组播源地址在每次 join 前实时重解析（IPTV VLAN
+      bounce/DHCP 换址后不再持续 ENODEV 到重启）；4K 转码内存治理
+      （probesize 40MB→2MB + 泵在带内 VPS/SPS/PPS 处才开始喂数，
+      ffmpeg 峰值 ~48MB→~12MB——DUT 上 ffmpeg 曾被 OOM killer 反复
+      击杀导致 4K 无法播放；AC-3 客户端环 16MB→8MB）；/status 显示
+      源地址；本版）
+- [x] 1.1.1 修复：僵尸客户端占满 `max_clients`——组播无数据时断开
+      的客户端永久占槽（MHD 连接线程卡在读取回调里，看不到对端
+      FIN），20 个之后所有选台 503。中继读取改为 1 秒有界等待 +
+      对端 FIN 检测 + 组播 15 秒无数据结束；槽位满时先回收已断开
+      的客户端；SIGTERM 现在能干净退出（原先 procd 得 SIGKILL）

@@ -108,7 +108,13 @@ static MHD_HANDLER_RET handle_relay(struct MHD_Connection *conn, const char *url
 		return ret;
 	}
 
-	if (mcast_client_count() >= CFG->max_clients) {
+	/* A full table is not a reason to refuse: a client that hung up on
+	 * a silent group is dead already and only waits for its owner to
+	 * notice (mcast_reap_dead).  Still full afterwards: 503. */
+	if (mcast_client_count() >= CFG->max_clients &&
+	    !mcast_reap_dead(CFG->max_clients)) {
+		log_msg(LL_WARN, "relay: too many clients (max %d)",
+			CFG->max_clients);
 		static const char busy[] = "too many clients\n";
 		struct MHD_Response *r = MHD_create_response_from_buffer(
 			sizeof(busy) - 1, (void *)busy, MHD_RESPMEM_PERSISTENT);
@@ -127,7 +133,20 @@ static MHD_HANDLER_RET handle_relay(struct MHD_Connection *conn, const char *url
 	const char *fs = fcc_en && fcc_enabled() &&
 			 epg_fcc_for_group(group, port, fccsrv, sizeof(fccsrv))
 			 ? fccsrv : NULL;
-	struct mcast_client *c = mcast_relay_open(group, port, fs, fcc_en);
+	/* 1.1: AC-3 (4K) channels get their audio transcoded to AAC, or
+	 * browser MSE plays video-only with a dead volume control; without
+	 * ffmpeg on the device the raw relay is served as before.  The
+	 * transcoder's stdin stalls ~1 s while ffmpeg parses the first
+	 * 4K HEVC IDR, so these clients open a deep ring - a 4 MB one
+	 * overflows in under a second at 4K rate and group_push kicks the
+	 * session mid-probe.  8 MB holds ~1.7 s at the measured ~4.6 MB/s
+	 * feed rate (2x the measured stall) while keeping the box-side
+	 * peak low: with the 2 MB ffmpeg probe this session peaks at
+	 * ~22 MB anon, on a box where OOM kills have taken out tailscaled
+	 * and iptvd itself during memory dips. */
+	int ac3 = CFG->xcode && epg_ac3_for_group(group, port);
+	struct mcast_client *c = mcast_relay_open_buf(group, port, fs, fcc_en,
+						      ac3 ? 8 * 1024 * 1024 : 0);
 	if (!c) {
 		static const char err[] = "relay unavailable (join failed / disabled)\n";
 		struct MHD_Response *r = MHD_create_response_from_buffer(
@@ -137,11 +156,17 @@ static MHD_HANDLER_RET handle_relay(struct MHD_Connection *conn, const char *url
 		return ret;
 	}
 
-	/* 1.1: AC-3 (4K) channels get their audio transcoded to AAC, or
-	 * browser MSE plays video-only with a dead volume control; without
-	 * ffmpeg on the device the raw relay is served as before */
+	/* let the reader see the peer (a client that hangs up while its
+	 * group is silent must release its slot); before any xcode pump
+	 * starts reading this client */
+	const union MHD_ConnectionInfo *ci =
+		MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CONNECTION_FD,
+					NULL);
+	if (ci)
+		mcast_relay_set_fd(c, ci->connect_fd);
+
 	struct xcode_sess *xc = NULL;
-	if (CFG->xcode && epg_ac3_for_group(group, port)) {
+	if (ac3) {
 		struct xcode_src xs = {
 			.read = relay_src_read,
 			.halt = relay_src_halt,
@@ -857,10 +882,17 @@ static MHD_HANDLER_RET handle_status(struct MHD_Connection *conn)
 	char *buf = malloc(4096);
 	if (!buf)
 		return MHD_NO;
-	char dev[40] = "(relay disabled)";
+	/* refresh+show the resolved source address: a stale one (interface
+	 * bounced, DHCP picked a new address) is immediately visible here
+	 * against `ip addr` on the device */
+	mcast_refresh_src();
+	char srcaddr[24];
+	mcast_source_addr(srcaddr, sizeof(srcaddr));
+	char dev[64] = "(relay disabled)";
 	if (CFG->device[0])
-		snprintf(dev, sizeof(dev), "%s%s", CFG->device,
-			 mcast_ready() ? " [up]" : " [waiting]");
+		snprintf(dev, sizeof(dev),
+			 mcast_ready() ? "%s [up, %s]" : "%s [waiting]",
+			 CFG->device, srcaddr);
 
 	char auth[96] = "disabled";
 	if (auth_mgr_enabled()) {
@@ -1017,6 +1049,14 @@ int httpd_run(struct iptv_cfg *cfg)
 		NULL, NULL, ahc, NULL,
 		MHD_OPTION_SOCK_ADDR, &laddr,
 		MHD_OPTION_NOTIFY_COMPLETED, request_done, NULL,
+		/* MHD's default no-data timeout is 5 s; an AC-3 (4K) channel
+		 * served through xcode sends nothing while ffmpeg probes for
+		 * the first IDR (up to ~9 s at 40 Mbps/8.6 s GOP on Shanghai
+		 * 4K feeds), so the default killed every cold start mid-probe
+		 * (xcode_close SIGKILLed ffmpeg: wrapper log exit=137).  30 s
+		 * resets on every sent chunk, so it only lengthens the
+		 * silent cold start, not dead-client reaping. */
+		MHD_OPTION_CONNECTION_TIMEOUT, 30,
 		MHD_OPTION_END);
 	if (!d) {
 		log_msg(LL_ERR, "httpd: cannot listen on %s:%d",

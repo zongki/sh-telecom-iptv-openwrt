@@ -7,7 +7,17 @@
 # (re-apply after `./scripts/feeds update`).
 #
 # Needed package config (make menuconfig under Libraries -> libffmpeg-custom):
-#   FFMPEG_CUSTOM_PROGRAMS=y            (brings swresample for `-ac 2`)
+#   FFMPEG_CUSTOM_PROGRAMS=y            (keeps swresample the LIBRARY on;
+#                                      the aresample FILTER below still
+#                                      needs the Makefile hunk - discovered
+#                                      2026-11-10: --disable-everything
+#                                      leaves zero filters, and `-ac 2`
+#                                      downmix makes ffmpeg insert aresample
+#                                      or die: "'aresample' filter not
+#                                      present, cannot convert audio
+#                                      formats" - stderr is /dev/null in
+#                                      xcode.c, so it surfaces only as
+#                                      "ended without output")
 #   FFMPEG_CUSTOM_ENCODER_aac=y
 #   FFMPEG_CUSTOM_DECODER_ac3=y  FFMPEG_CUSTOM_DECODER_hevc=y
 #   FFMPEG_CUSTOM_PARSER_ac3=y  FFMPEG_CUSTOM_PARSER_aac=y
@@ -30,7 +40,7 @@
 
 --- a/multimedia/ffmpeg/Makefile
 +++ b/multimedia/ffmpeg/Makefile
-@@ -25,6 +25,7 @@ PKG_CPE_ID:=cpe:/a/ffmpeg:ffmpeg
+@@ -25,6 +25,7 @@ PKG_CPE_ID:=cpe:/a:ffmpeg:ffmpeg
  PKG_BUILD_PARALLEL:=1
 
  FFMPEG_CUSTOM_ENCODERS:= \
@@ -38,3 +48,11 @@
  	ac3 \
  	jpegls \
  	mpeg1video \
+@@ -572,6 +573,7 @@ endif
+   FFMPEG_CONFIGURE+= \
+ 	--disable-swscale \
+ 	--disable-everything \
++	--enable-filter=aresample \
+ 	$(call FFMPEG_ENABLE,encoder,$(FFMPEG_CUSTOM_ENCODERS),CONFIG_FFMPEG_CUSTOM_ENCODER) \
+ 	$(call FFMPEG_ENABLE,decoder,$(FFMPEG_CUSTOM_DECODERS),CONFIG_FFMPEG_CUSTOM_DECODER) \
+ 	$(call FFMPEG_ENABLE,muxer,$(FFMPEG_CUSTOM_MUXERS),CONFIG_FFMPEG_CUSTOM_MUXER) \
