@@ -108,7 +108,13 @@ static MHD_HANDLER_RET handle_relay(struct MHD_Connection *conn, const char *url
 		return ret;
 	}
 
-	if (mcast_client_count() >= CFG->max_clients) {
+	/* A full table is not a reason to refuse: a client that hung up on
+	 * a silent group is dead already and only waits for its owner to
+	 * notice (mcast_reap_dead).  Still full afterwards: 503. */
+	if (mcast_client_count() >= CFG->max_clients &&
+	    !mcast_reap_dead(CFG->max_clients)) {
+		log_msg(LL_WARN, "relay: too many clients (max %d)",
+			CFG->max_clients);
 		static const char busy[] = "too many clients\n";
 		struct MHD_Response *r = MHD_create_response_from_buffer(
 			sizeof(busy) - 1, (void *)busy, MHD_RESPMEM_PERSISTENT);
@@ -149,6 +155,15 @@ static MHD_HANDLER_RET handle_relay(struct MHD_Connection *conn, const char *url
 		MHD_destroy_response(r);
 		return ret;
 	}
+
+	/* let the reader see the peer (a client that hangs up while its
+	 * group is silent must release its slot); before any xcode pump
+	 * starts reading this client */
+	const union MHD_ConnectionInfo *ci =
+		MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CONNECTION_FD,
+					NULL);
+	if (ci)
+		mcast_relay_set_fd(c, ci->connect_fd);
 
 	struct xcode_sess *xc = NULL;
 	if (ac3) {

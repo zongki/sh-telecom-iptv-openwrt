@@ -31,6 +31,24 @@
 #define MAX_GROUPS   64
 #define MAX_CLIENTS  256
 
+/* mcast_relay_read waits at most this long before returning "nothing
+ * yet".  The HTTP layer runs it inside libmicrohttpd's reader callback:
+ * for as long as it blocks, MHD neither polls the client socket nor
+ * applies its own connection timeout, so a group that goes silent parks
+ * the connection thread in there for good - and a client that hung up
+ * during the silence keeps its slot forever (twenty of those and every
+ * zap got 503).  One second bounds both the peer check and how long
+ * MHD_stop_daemon waits for streamers on shutdown. */
+#define RELAY_WAIT_MS  1000
+/* No packet pushed to a group for this long ends its clients: the
+ * source is gone (dead channel, IPTV VLAN down) and waiting only holds
+ * the join and the slots.  Carrier join latency is ~1 s and an FCC
+ * merge waits 2-3 s, so this only fires on a dead source. */
+#define RELAY_IDLE_S   15
+/* mcast_reap_dead gives a marked client's owner this long to return
+ * from its read and release the slot (needs one full RELAY_WAIT_MS) */
+#define REAP_WAIT_MS   1500
+
 /* RTP reorder window (0.1.1): jitter that swaps two RTP packets on the
  * wire reaches clients as a corrupted TS burst.  The group thread holds
  * out-of-order packets briefly and releases them in seq order; in-order
@@ -62,6 +80,9 @@ struct mgroup {
 	pthread_t thread;
 	pthread_mutex_t lock;      /* protects clients list */
 	struct mcast_client *clients;
+	/* monotonic seconds of the last group_push; written by the group
+	 * thread, read by client threads - one word, so lock-free */
+	volatile int last_data_s;
 	/* 0.6 FCC fast channel change (group thread only) */
 	struct fcc_sess *fcc;      /* active session, NULL once over */
 	int fcc_out_any;           /* pushed >=1 accelerated packet */
@@ -87,6 +108,7 @@ struct mcast_client {
 	size_t cap, head, len;     /* ring: head = first byte, len = fill */
 	int dead;                  /* 0 live, 1 closed, 2 kicked (overflow) */
 	int64_t bytes_out;
+	int fd;                    /* client socket for the peer check, -1 = none */
 };
 
 static struct {
@@ -124,6 +146,7 @@ static int rtp_payload_offset(const unsigned char *p, int len)
 
 static void group_push(struct mgroup *g, const unsigned char *data, int len)
 {
+	g->last_data_s = (int)(util_now_ms() / 1000);
 	pthread_mutex_lock(&g->lock);
 	struct mcast_client *c;
 	for (c = g->clients; c; c = c->next) {
@@ -459,6 +482,41 @@ void mcast_refresh_src(void)
 	pthread_mutex_unlock(&S.glock);
 }
 
+/* -------- client liveness -------- */
+
+/* the read waits are timed on the monotonic clock so an NTP step can
+ * neither cut them short nor stretch them */
+static void cv_init_monotonic(pthread_cond_t *cv)
+{
+	pthread_condattr_t ca;
+	pthread_condattr_init(&ca);
+	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+	pthread_cond_init(cv, &ca);
+	pthread_condattr_destroy(&ca);
+}
+
+/* Has the peer closed?  A non-blocking peek at the client socket: EOF
+ * (or a reset) means it is gone.  False without a socket and for peers
+ * that are still there. */
+static int peer_gone(int fd)
+{
+	if (fd < 0)
+		return 0;
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	if (poll(&p, 1, 0) <= 0)
+		return 0;
+	if (p.revents & (POLLHUP | POLLERR))
+		return 1;
+	if (!(p.revents & POLLIN))
+		return 0;
+	unsigned char b;
+	ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+	if (n == 0)
+		return 1;              /* the peer's FIN */
+	return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+	       errno != EINTR;
+}
+
 struct mcast_client *mcast_relay_open_buf(in_addr_t group, int port,
 			      const char *fcc_srv, int fcc_en, size_t cap)
 {
@@ -487,8 +545,9 @@ struct mcast_client *mcast_relay_open_buf(in_addr_t group, int port,
 		return NULL;
 	}
 	c->cap = cap;
+	c->fd = -1;
 	pthread_mutex_init(&c->mu, NULL);
-	pthread_cond_init(&c->cv, NULL);
+	cv_init_monotonic(&c->cv);
 
 	struct mgroup *g;
 	for (g = S.groups; g; g = g->next)
@@ -502,6 +561,7 @@ struct mcast_client *mcast_relay_open_buf(in_addr_t group, int port,
 			goto fail;
 		g->ip = group;
 		g->port = port;
+		g->last_data_s = (int)(util_now_ms() / 1000);
 		pthread_mutex_init(&g->lock, NULL);
 		g->fd = socket(AF_INET, SOCK_DGRAM, 0);
 		if (g->fd < 0)
@@ -611,11 +671,33 @@ struct mcast_client *mcast_relay_open(in_addr_t group, int port,
 int mcast_relay_read(struct mcast_client *c, void *out, size_t max)
 {
 	pthread_mutex_lock(&c->mu);
-	while (c->len == 0 && !c->dead) {
+	if (c->len == 0 && !c->dead) {
 		struct timespec ts;
-		clock_gettime(CLOCK_REALTIME, &ts);
-		ts.tv_sec += 2;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		ts.tv_nsec += (long)RELAY_WAIT_MS * 1000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
 		pthread_cond_timedwait(&c->cv, &c->mu, &ts);
+	}
+	if (c->len == 0 && !c->dead) {
+		/* the group stayed silent for a whole slice: check that there
+		 * is still a peer to stream to and a source to stream */
+		int gone = peer_gone(c->fd);
+		int idle = !gone && c->g &&
+			   (int)(util_now_ms() / 1000) - c->g->last_data_s >=
+			   RELAY_IDLE_S;
+		if (gone || idle) {
+			c->dead = 1;
+			if (idle)
+				log_msg(LL_WARN,
+					"relay: no data from %s:%d for %ds",
+					inet_ntoa((struct in_addr){ c->g->ip }),
+					c->g->port, RELAY_IDLE_S);
+			else
+				log_msg(LL_INFO, "relay: client went away");
+		}
 	}
 	if (c->len == 0) {
 		int dead = c->dead;
@@ -692,6 +774,43 @@ void mcast_relay_close(struct mcast_client *c)
 	pthread_mutex_unlock(&S.glock);
 	if (last)
 		group_teardown(g);
+}
+
+void mcast_relay_set_fd(struct mcast_client *c, int fd)
+{
+	if (c)
+		c->fd = fd;
+}
+
+int mcast_reap_dead(int limit)
+{
+	int64_t deadline = util_now_ms() + REAP_WAIT_MS;
+	int marked = 0;
+	for (int first = 1; ; first = 0) {
+		int taken;
+		pthread_mutex_lock(&S.glock);
+		for (struct mgroup *g = S.groups; g; g = g->next) {
+			pthread_mutex_lock(&g->lock);
+			for (struct mcast_client *c = g->clients; c; c = c->next) {
+				pthread_mutex_lock(&c->mu);
+				if (!c->dead && peer_gone(c->fd)) {
+					c->dead = 1;
+					pthread_cond_broadcast(&c->cv);
+					marked++;
+				}
+				pthread_mutex_unlock(&c->mu);
+			}
+			pthread_mutex_unlock(&g->lock);
+		}
+		taken = S.nclients;
+		pthread_mutex_unlock(&S.glock);
+		if (taken < limit || !marked || util_now_ms() >= deadline)
+			return taken < limit;
+		if (first)
+			log_msg(LL_WARN,
+				"relay: table full, reaping departed clients");
+		usleep(20000);
+	}
 }
 
 int mcast_group_count(void)
