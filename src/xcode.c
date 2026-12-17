@@ -7,9 +7,12 @@
  *                                  failing the whole MediaSource session
  *                                  (python reference finding, verified
  *                                  on the Sichuan 4K path)
- *   -probesize/-analyzeduration    1 MB / 1 s probe hints keep the
- *                                  zap-in delay well under a second on
- *                                  a ~20 Mbps feed
+ *   -probesize/-analyzeduration    40 MB / 10 s: the probe must span
+ *                                  an IDR on the heaviest feed (37 Mbps
+ *                                  4K with >3 s between in-band
+ *                                  parameter sets); caps stop early once
+ *                                  every stream resolves, so light
+ *                                  channels still start fast
  * The exec status is reported through a CLOEXEC pipe: EOF = execved,
  * one byte = errno, so a vanished binary degrades to the raw stream
  * instead of a dead response. */
@@ -27,10 +30,47 @@
 #include "xcode.h"
 #include "iptv.h"
 #include "log.h"
+#include "util.h"
+
+/* HEVC in-band parameter sets (VPS/SPS/PPS) ride only with IDRs on
+ * these feeds.  Everything before them is unusable twice over: the
+ * mpegts muxer refuses to open before it has seen them ("dimensions
+ * not set"), and the hevc parser buffers the whole pre-IDR span while
+ * it fails to assemble access units ("PPS id out of range" spam) -
+ * at ~4.6 MB/s that is a ~15-40 MB RSS balloon, which the OOM killer
+ * answers ("Out of memory: Killed process (ffmpeg)").  So the pump
+ * discards everything until the first start-code-prefixed
+ * VPS/SPS/PPS sequence, and feeds from there: ffmpeg's probe resolves
+ * immediately, RSS stays ~12 MB, and the player's first decodable
+ * frame is that same IDR (which it would wait for anyway).  The scan
+ * is cumulative across chunks: the sets may straddle a read boundary.
+ */
+static unsigned chunk_param_set_bits(const unsigned char *p, size_t n,
+				     unsigned seen)
+{
+	for (size_t i = 0; i + 4 < n; i++) {
+		if (p[i] || p[i + 1] || p[i + 2] != 1)
+			continue;
+		switch (p[i + 3] & 0x7e) {   /* hevc nal type << 1 */
+		case 0x40: seen |= 1; break;   /* VPS (32) */
+		case 0x42: seen |= 2; break;   /* SPS (33) */
+		case 0x44: seen |= 4; break;   /* PPS (34) */
+		}
+	}
+	return seen;
+}
 
 static char *const ffmpeg_argv[] = {
 	"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-	"-f", "mpegts", "-probesize", "1000000", "-analyzeduration", "1000000",
+	/* The pump starts feeding at the first in-band VPS/SPS/PPS (see
+	 * above), so this probe resolves within its first packets - a
+	 * small probesize both keeps find_stream_info's packet buffering
+	 * tiny and cannot miss the parameter sets.  (The historical 40 MB
+	 * probesize buffered ~40 MB anon and was OOM-killed on this box;
+	 * probes that small-only never resolve on mid-GOP joins and the
+	 * muxer dies with "dimensions not set" - the gate above is what
+	 * makes a small probe possible.) */
+	"-f", "mpegts", "-probesize", "2000000", "-analyzeduration", "10000000",
 	"-i", "pipe:0",
 	"-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-ac", "2",
 	"-muxdelay", "0.1", "-f", "mpegts", "pipe:1",
@@ -95,6 +135,8 @@ static void *pump_thread(void *arg)
 	char *buf = malloc(65536);   /* heap: musl thread stacks are 128KB */
 	if (!buf)
 		goto out;
+	unsigned ps_seen = 0;        /* in-band VPS/SPS/PPS detection */
+	int64_t gate_ms = util_now_ms();
 	for (;;) {
 		ssize_t n = x->src.read(x->src.src, buf, 65536);
 		if (n < 0)
@@ -104,6 +146,15 @@ static void *pump_thread(void *arg)
 				break;
 			usleep(20000);  /* defensive: sources block internally */
 			continue;
+		}
+		if (ps_seen != 7) {     /* discard everything pre-IDR */
+			ps_seen = chunk_param_set_bits(
+				(const unsigned char *)buf, (size_t)n, ps_seen);
+			if (ps_seen != 7) {
+				if (util_now_ms() - gate_ms < 15000)
+					continue;   /* keep waiting for the IDR */
+				ps_seen = 7;    /* degrade: feed raw, like 1.0 */
+			}
 		}
 		size_t off = 0;
 		while (off < (size_t)n) {

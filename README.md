@@ -301,5 +301,11 @@ vod_halt）。行为细节：
       回退组播，序号无缝回切；协议见 `docs/rtp2httpd-reference.md`）
 - [x] 1.0 Web 前端（单文件 + mpegts.js 随包分发，
       直播/时移/点播/搜索/遥控器键盘）
-- [x] 1.1 AC-3→AAC 音频转码（本版。4K 台浏览器有声可调；
+- [x] 1.1 AC-3→AAC 音频转码（4K 台浏览器有声可调；
       ffmpeg 缺席自动回退直通，python xcode.py → C）
+- [x] 1.1.1 加固：组播源地址在每次 join 前实时重解析（IPTV VLAN
+      bounce/DHCP 换址后不再持续 ENODEV 到重启）；4K 转码内存治理
+      （probesize 40MB→2MB + 泵在带内 VPS/SPS/PPS 处才开始喂数，
+      ffmpeg 峰值 ~48MB→~12MB——DUT 上 ffmpeg 曾被 OOM killer 反复
+      击杀导致 4K 无法播放；AC-3 客户端环 16MB→8MB）；/status 显示
+      源地址；本版）

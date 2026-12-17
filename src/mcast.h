@@ -22,6 +22,13 @@ int  mcast_ready(void);
 struct mcast_client *mcast_relay_open(in_addr_t group, int port,
 			      const char *fcc_srv, int fcc_en);
 
+/* Same, with a per-client ring cap.  The xcode path needs a deep ring:
+ * while ffmpeg's probe pauses stdin to parse the first 4K HEVC IDR
+ * (~1 s at 37 Mbps), a CLBUF_SIZE ring overflows and group_push kicks
+ * the "slow" client mid-probe - session ends after ~5 MB every time. */
+struct mcast_client *mcast_relay_open_buf(in_addr_t group, int port,
+			      const char *fcc_srv, int fcc_en, size_t cap);
+
 /* Blocking read for the HTTP layer: >0 bytes copied, 0 orderly end,
  * -1 error / kicked. */
 int  mcast_relay_read(struct mcast_client *c, void *buf, size_t max);
@@ -37,5 +44,11 @@ void mcast_relay_halt(struct mcast_client *c);
 /* /status counters */
 int  mcast_group_count(void);
 int  mcast_client_count(void);
+
+/* dotted source address ("" when the device is down), for /status */
+void mcast_source_addr(char *out, size_t n);
+
+/* re-resolve the source address now (also done per join) */
+void mcast_refresh_src(void);
 
 #endif

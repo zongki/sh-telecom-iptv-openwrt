@@ -92,6 +92,8 @@ struct mcast_client {
 static struct {
 	char device[32];
 	in_addr_t ifaddr;
+	int ifaddr_static;         /* bind_addr UCI override: never refresh */
+	int src_down;              /* logged the "no IPv4" transition */
 	int rtp_mode;
 	int reorder;
 	struct mgroup *groups;
@@ -407,26 +409,87 @@ static void group_teardown(struct mgroup *g)
 
 /* -------- public API -------- */
 
-struct mcast_client *mcast_relay_open(in_addr_t group, int port,
-			      const char *fcc_srv, int fcc_en)
+/* Re-resolve the source device's current IPv4 (called under S.glock).
+ * The IPTV VLAN can bounce while the daemon runs and DHCP may hand out
+ * a new address; joining with the address cached at startup fails with
+ * ENODEV on every channel click until restart (observed live). */
+static void refresh_src_addr(void)
 {
-	if (!mcast_ready() || port < 1 || port > 65535 ||
-	    !IN_MULTICAST(ntohl(group)))
+	char addr[48];
+	in_addr_t a = 0;
+
+	if (!S.device[0])
+		return;
+	if (!S.ifaddr_static &&
+	    util_if_addr(S.device, addr, sizeof(addr)) == 0) {
+		a = inet_addr(addr);
+		if (a == (in_addr_t)-1)
+			a = 0;
+	}
+	if (a) {
+		if (!S.ifaddr)
+			log_msg(LL_INFO, "relay: source %s (%s)",
+				S.device, addr);
+		S.ifaddr = a;
+		S.src_down = 0;
+	} else {
+		S.ifaddr = 0;
+		if (!S.ifaddr_static && !S.src_down) {
+			S.src_down = 1;
+			log_msg(LL_ERR, "relay: no IPv4 on '%s'", S.device);
+		}
+	}
+}
+
+/* dotted source address ("" when the device is down), for /status */
+void mcast_source_addr(char *out, size_t n)
+{
+	out[0] = '\0';
+	if (!S.ifaddr)
+		return;
+	inet_ntop(AF_INET, &S.ifaddr, out, n);
+}
+
+/* re-resolve now (the open path does this per join; /status calls it
+ * for a live view of the source address) */
+void mcast_refresh_src(void)
+{
+	pthread_mutex_lock(&S.glock);
+	refresh_src_addr();
+	pthread_mutex_unlock(&S.glock);
+}
+
+struct mcast_client *mcast_relay_open_buf(in_addr_t group, int port,
+			      const char *fcc_srv, int fcc_en, size_t cap)
+{
+	if (port < 1 || port > 65535 || !IN_MULTICAST(ntohl(group)) ||
+	    !S.device[0])
 		return NULL;
 
-	struct mcast_client *c = calloc(1, sizeof(*c));
-	if (!c)
-		return NULL;
-	c->buf = malloc(CLBUF_SIZE);
-	if (!c->buf) {
-		free(c);
+	pthread_mutex_lock(&S.glock);
+	refresh_src_addr();
+	if (!mcast_ready()) {
+		pthread_mutex_unlock(&S.glock);
 		return NULL;
 	}
-	c->cap = CLBUF_SIZE;
+
+	struct mcast_client *c = calloc(1, sizeof(*c));
+	if (!c) {
+		pthread_mutex_unlock(&S.glock);
+		return NULL;
+	}
+	if (!cap)
+		cap = CLBUF_SIZE;
+	c->buf = malloc(cap);
+	if (!c->buf) {
+		free(c);
+		pthread_mutex_unlock(&S.glock);
+		return NULL;
+	}
+	c->cap = cap;
 	pthread_mutex_init(&c->mu, NULL);
 	pthread_cond_init(&c->cv, NULL);
 
-	pthread_mutex_lock(&S.glock);
 	struct mgroup *g;
 	for (g = S.groups; g; g = g->next)
 		if (g->ip == group && g->port == port)
@@ -537,6 +600,12 @@ fail:
 	free(c->buf);
 	free(c);
 	return NULL;
+}
+
+struct mcast_client *mcast_relay_open(in_addr_t group, int port,
+			      const char *fcc_srv, int fcc_en)
+{
+	return mcast_relay_open_buf(group, port, fcc_srv, fcc_en, 0);
 }
 
 int mcast_relay_read(struct mcast_client *c, void *out, size_t max)
@@ -662,6 +731,7 @@ int mcast_init(const char *device, const char *bind_addr, int rtp_mode,
 		log_msg(LL_ERR, "relay: bad source address '%s'", addr);
 		return -1;
 	}
+	S.ifaddr_static = bind_addr && *bind_addr;
 	log_msg(LL_INFO, "relay: source %s (%s)", S.device, addr);
 	return 0;
 }

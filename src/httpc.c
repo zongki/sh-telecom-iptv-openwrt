@@ -595,6 +595,20 @@ static int one_request(struct httpc *c, const char *url, const char *method,
 	}
 	rc = 0;
 
+	/* IPTV_DUMP_RESP: capture response bodies (auth chain, EPG JSON)
+	 * to /tmp/cresp.log - the twin of IPTV_DUMP_REQ above; answers
+	 * "what did the carrier actually send" without a second replay
+	 * (ottauth authenticators are single-use, replays get error 2006) */
+	if (getenv("IPTV_DUMP_RESP") && resp->body) {
+		FILE *df = fopen("/tmp/cresp.log", "a");
+		if (df) {
+			fprintf(df, "===== %s\n", url);
+			fwrite(resp->body, 1, resp->len, df);
+			fprintf(df, "\n");
+			fclose(df);
+		}
+	}
+
 out_free:
 	if (rc < 0) {
 		free(resp->body);
