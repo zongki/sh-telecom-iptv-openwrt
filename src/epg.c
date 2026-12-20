@@ -26,19 +26,30 @@
                                      * carrier EPG) */
 #define PROG_MAX         2000       /* server-side limit in the form */
 
-/* ottauth-only channels named by hand (python PID_NAMES) */
+/* ottauth-only channels named by hand (python PID_NAMES).  A 4K channel
+ * added here is Dolby audio as well: list its pid in AC3_PIDS too, or
+ * xcode is skipped and the browser plays it video-only. */
 static const struct { const char *pid, *name; } PID_NAMES[] = {
 	{ "6000130", "北京卫视4K" }, { "6000133", "广东卫视4K" },
 	{ "6000134", "深圳卫视4K" }, { "6000138", "东方卫视4K" },
 	{ "6000139", "浙江卫视4K" }, { "6000140", "湖南卫视4K" },
 	{ "6000141", "江苏卫视4K" }, { "6000142", "四川卫视4K" },
 	{ "6000143", "山东卫视4K" },
+	/* carrier additions of 2026-12 (verified by their on-screen logos):
+	 * E-AC-3 audio - the device ffmpeg needs the eac3 decoder for
+	 * these (docs/ffmpeg-custom-aac.patch); with only the ac3 one it
+	 * identifies the track but drops it, again video-only */
+	{ "6000154", "天津卫视4K" }, { "6000155", "江西卫视4K" },
+	{ "6000156", "重庆卫视4K" }, { "6000157", "辽宁卫视4K" },
+	{ "6000158", "贵州卫视4K" },
 };
 
-/* AC-3 audio channels (python AC3_PIDS), kept for the 1.0 frontend */
+/* Dolby Digital (AC-3 / E-AC-3) audio channels (python AC3_PIDS), kept
+ * for the 1.0 frontend; this is what decides whether xcode transcodes */
 static const char *const AC3_PIDS[] = {
 	"6000120", "6000130", "6000133", "6000134", "6000138",
 	"6000139", "6000140", "6000141", "6000142", "6000143",
+	"6000154", "6000155", "6000156", "6000157", "6000158",
 };
 
 /* (category, epg7 cateID); NULL cateID = name-based (4K) */
@@ -344,7 +355,7 @@ static int merge_channels(const struct auth_state *st,
 		free(cl);
 	}
 
-	/* ac3 flag by short pid */
+	/* ac3 flag by short pid (AC-3 and E-AC-3 alike: both need xcode) */
 	for (int i = 0; i < n; i++) {
 		char sp[24];
 		short_pid(out[i].pid, sp, sizeof(sp));

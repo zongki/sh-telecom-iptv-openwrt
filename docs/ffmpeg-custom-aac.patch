@@ -1,7 +1,19 @@
-# OpenWrt packages feed: expose ffmpeg's native AAC encoder to the
-# libffmpeg-custom variant.  Upstream's custom whitelist omits it, but
-# the AC-3 -> AAC transcode in this package's xcode module uses
-# `-c:a aac` (the native encoder - no external dependency needed).
+# OpenWrt packages feed: expose ffmpeg components that the libffmpeg-custom
+# variant needs but upstream's custom whitelist omits.
+#
+#   encoder aac   the native AAC encoder.  The audio transcode in this
+#                 package's xcode module uses `-c:a aac` (the native encoder -
+#                 no external dependency needed).
+#   decoder eac3  E-AC-3 (Dolby Digital Plus).  Added 2026-12-20 for the
+#                 carrier's five new 4K channels (天津/江西/重庆/辽宁/贵州
+#                 卫视4K, pids 6000154-6000158): their audio is E-AC-3 5.1
+#                 (PMT stream_type 0x06 + descriptor 0x7A), not AC-3.  With
+#                 only the ac3 decoder ffmpeg still recognises the track
+#                 ("Audio: eac3 ([6][0][0][0] / 0x0006), 0 channels") but has
+#                 no decoder for it and silently drops it - the output is
+#                 video-only, i.e. still silent, so flagging the channels in
+#                 the daemon is not enough on its own.  (In ffmpeg's configure
+#                 eac3_decoder selects ac3_decoder.)
 #
 # Apply inside the OpenWrt tree:  patch -p1 -d feeds/packages < this file
 # (re-apply after `./scripts/feeds update`).
@@ -19,36 +31,75 @@
 #                                      xcode.c, so it surfaces only as
 #                                      "ended without output")
 #   FFMPEG_CUSTOM_ENCODER_aac=y
-#   FFMPEG_CUSTOM_DECODER_ac3=y  FFMPEG_CUSTOM_DECODER_hevc=y
+#   FFMPEG_CUSTOM_DECODER_ac3=y  FFMPEG_CUSTOM_DECODER_eac3=y
+#   FFMPEG_CUSTOM_DECODER_hevc=y
 #   FFMPEG_CUSTOM_PARSER_ac3=y  FFMPEG_CUSTOM_PARSER_aac=y
 #   FFMPEG_CUSTOM_PARSER_hevc=y  FFMPEG_CUSTOM_PARSER_h264=y
 #   FFMPEG_CUSTOM_MUXER_mpegts=y  FFMPEG_CUSTOM_DEMUXER_mpegts=y
 #   FFMPEG_CUSTOM_PROTOCOL_file=y  FFMPEG_CUSTOM_PROTOCOL_pipe=y
 # Then select ffmpeg-custom (the CLI the daemon execs).
 #
---- a/multimedia/ffmpeg/Config.in
-+++ b/multimedia/ffmpeg/Config.in
-@@ -162,6 +162,9 @@ config FFMPEG_CUSTOM_SELECT_libx264
-
+# Not enabled, by choice: FFMPEG_CUSTOM_DECODER_aac (~300 KB).  It only
+# matters for a channel the daemon flags `ac3` whose audio is in fact AAC -
+# xcode then runs `-c:a aac` on an AAC input, needs to decode it first and,
+# without the decoder, exits "Decoder (codec aac) not found for input stream
+# #0:1"; the response ends with no output at all.  Enable it if such a
+# channel shows up (or to make the flag safe for any Dolby/AAC source).
+#
+# PKG_RELEASE goes 1 -> 2 together with the eac3 decoder so the rebuilt ipk is
+# tellable on the device (opkg list-installed) and upgrades cleanly.
+#
+--- a/multimedia/ffmpeg/Config.in	2026-12-20 11:01:34.395475750 +0800
++++ b/multimedia/ffmpeg/Config.in	2026-12-20 10:59:49.476953747 +0800
+@@ -171,6 +171,9 @@
+ 
  comment "Encoders"
-
+ 
 +config FFMPEG_CUSTOM_ENCODER_aac
 +	bool "AAC (native)"
 +
  config FFMPEG_CUSTOM_ENCODER_ac3
  	bool "AC3"
-
---- a/multimedia/ffmpeg/Makefile
-+++ b/multimedia/ffmpeg/Makefile
-@@ -25,6 +25,7 @@ PKG_CPE_ID:=cpe:/a:ffmpeg:ffmpeg
- PKG_BUILD_PARALLEL:=1
-
+ 
+@@ -213,6 +216,9 @@
+ config FFMPEG_CUSTOM_DECODER_ac3
+ 	bool "AC3"
+ 
++config FFMPEG_CUSTOM_DECODER_eac3
++	bool "E-AC-3"
++
+ config FFMPEG_CUSTOM_DECODER_alac
+ 	bool "ALAC"
+ 
+diff -ruN pristine/multimedia/ffmpeg/Makefile cur/multimedia/ffmpeg/Makefile
+--- a/multimedia/ffmpeg/Makefile	2026-12-20 11:01:34.329631443 +0800
++++ b/multimedia/ffmpeg/Makefile	2026-12-20 10:59:49.384953747 +0800
+@@ -10,7 +10,7 @@
+ 
+ PKG_NAME:=ffmpeg
+ PKG_VERSION:=3.4.9
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz
+ PKG_SOURCE_URL:=https://ffmpeg.org/releases/
+@@ -23,6 +23,7 @@
+ PKG_CPE_ID:=cpe:/a:ffmpeg:ffmpeg
+ 
  FFMPEG_CUSTOM_ENCODERS:= \
 +	aac \
  	ac3 \
  	jpegls \
  	mpeg1video \
-@@ -572,6 +573,7 @@ endif
+@@ -37,6 +38,7 @@
+ FFMPEG_CUSTOM_DECODERS:= \
+ 	aac \
+ 	ac3 \
++	eac3 \
+ 	alac \
+ 	amrnb \
+ 	amrwb \
+@@ -572,6 +574,7 @@
    FFMPEG_CONFIGURE+= \
  	--disable-swscale \
  	--disable-everything \

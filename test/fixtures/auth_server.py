@@ -151,6 +151,12 @@ class H(BaseHTTPRequestHandler):
                 b"ChannelURL=\"igmp://225.1.1.2:5000\",TimeShift=\"1\","
                 b"ChannelSDP=\"rtsp://x/SHDXFH_live/0000000006000130\","
                 b"TimeShiftURL=\"rtsp://x/LIVE/6000130\");"
+                # 2026-12 carrier addition: E-AC-3 4K channel, named by
+                # the pid table (天津卫视4K) - 32-digit SDP pid as on the wire
+                b"channelArray.push(ChannelID=\"300\",UserChannelID=\"300\","
+                b"ChannelURL=\"igmp://225.1.1.3:5000\",TimeShift=\"1\","
+                b"ChannelSDP=\"rtsp://x/SHDXFH_live/00000001000000050000000006000154\","
+                b"TimeShiftURL=\"rtsp://x/LIVE/6000154\");"
                 b"<form action='http://127.0.0.1:%d/epg/index.jsp' method='POST'>"
                 b"<input name='ut' value='UT-4321'></form></html>" % PORT)
         elif u.path == "/epg/index.jsp":

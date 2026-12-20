@@ -263,9 +263,10 @@ Apache-2.0）安装到 `/usr/share/sh-telecom-iptv/web/`，由 iptvd 直接伺�
 
 ## AC-3→AAC 音频转码（1.1）
 
-4K 频道（CCTV-4K 124、9063~9071 卫视4K 等，频道表 `ac3` 标记，
-9999 奥林匹克4K 除外——它音轨本就不是 AC-3）为 HEVC+AC-3，浏览器
-MSE 无 ac-3 解码许可，音轨进不了 MediaSource：画面正常但无声、
+4K 频道（CCTV-4K 124、北京/东方/浙江等 9 个卫视4K、2026-12 新增的
+5 个卫视4K，频道表 `ac3` 标记，9999 奥林匹克4K 除外——它音轨本就不是
+Dolby）为 HEVC + Dolby Digital（AC-3 或 E-AC-3），浏览器
+MSE 无 ac-3/eac-3 解码许可，音轨进不了 MediaSource：画面正常但无声、
 音量键失效。xcode 模块在 `/udp` `/ts` `/vod` 三个流端点上把这些
 频道的流经 ffmpeg 子进程（`-c:v copy -c:a aac -b:a 256k -ac 2`，
 5.1 必须降混双声道——mpegts.js 声明 HE-AAC 而 Chrome 的 HE-AAC
@@ -287,6 +288,16 @@ vod_halt）。行为细节：
   而它注册在软解之前会毒化 find_stream_info——feed Makefile 本地
   补丁 --disable）。custom 变体因 `--disable-everything` 白名单制
   天然无此问题。
+- **E-AC-3 频道（2026-12 新增）**：运营商新上的 5 个卫视4K——天津
+  6000154、江西 6000155、重庆 6000156、辽宁 6000157、贵州 6000158
+  ——音轨是 E-AC-3（Dolby Digital Plus）5.1 声道（PMT
+  `stream_type 0x06` + 描述符 `0x7A`），不是 AC-3；浏览器同样解不了，
+  走同一个 xcode 转码。但 **ffmpeg-custom 必须再开
+  `FFMPEG_CUSTOM_DECODER_eac3`**（白名单同样漏了它，补丁同上）：只开
+  `ac3` 时 ffmpeg 认得出音轨（`Audio: eac3, 0 channels`）却没有解码器，
+  会把音轨**静默丢弃**——输出变成纯视频，照样无声。所以新增这类频道
+  要三处一起动：`PID_NAMES`（名称）、`AC3_PIDS`（`ac3` 标记，漏了就
+  不转码）、ffmpeg-custom 的解码器白名单（漏了转码丢音轨）。
 - 未装 ffmpeg 时告警一次并直通原始流（等价 1.0 行为）。
 - ffmpeg 中途退出则该 HTTP 响应正常收尾，客户端重连/重选台即可。
 - UCI `option xcode '0'` 可整体关闭（默认开）。
@@ -319,3 +330,7 @@ vod_halt）。行为细节：
       FIN），20 个之后所有选台 503。中继读取改为 1 秒有界等待 +
       对端 FIN 检测 + 组播 15 秒无数据结束；槽位满时先回收已断开
       的客户端；SIGTERM 现在能干净退出（原先 procd 得 SIGKILL）
+- [x] 1.1.1 增补：2026-12 运营商新增 5 个 E-AC-3 卫视4K（天津/江西/
+  重庆/辽宁/贵州，PID 6000154~6000158）——补频道映射并纳入 `ac3`
+  转码标记（原先未标记，原样转发后浏览器无声）；配套 ffmpeg-custom
+  开 `eac3` 解码器（见 1.1 节）

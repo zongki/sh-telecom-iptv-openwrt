@@ -56,12 +56,12 @@ int main(void)
 		usleep(100000);
 	}
 	CHECK("auth chain ok", st.ok);
-	CHECK("raw channels parsed", st.nraw == 2);
+	CHECK("raw channels parsed", st.nraw == 3);
 
 	epg_mgr_start();
 	int n = epg_refresh_channels(&st);
-	/* epg7-merged + ottauth-only leftover + hand-verified static ch */
-	CHECK("merge count (epg7+leftover+static)", n == 3);
+	/* epg7-merged + ottauth-only leftovers + hand-verified static ch */
+	CHECK("merge count (epg7+leftover+static)", n == 4);
 
 	struct epg_channel ch;
 	CHECK("find merged channel", epg_find_channel("1346060", &ch) == 0);
@@ -89,6 +89,25 @@ int main(void)
 	CHECK("leftover named by pid table", strcmp(ch2.name, "北京卫视4K") == 0);
 	CHECK("leftover no", ch2.no == 9001);
 	CHECK("leftover ac3 + 4K cat", ch2.ac3 == 1 && strcmp(ch2.cats, "4K") == 0);
+
+	/* 2026-12 carrier addition: E-AC-3 4K channel on a 32-digit pid.
+	 * It must be named, numbered after the earlier leftovers and -
+	 * this is the audio fix - flagged for xcode, and the live group
+	 * lookup that handle_relay uses must see it too */
+	struct epg_channel ch3;
+	CHECK("find E-AC-3 channel",
+	      epg_find_channel("00000001000000050000000006000154", &ch3) == 0);
+	CHECK("E-AC-3 named by pid table",
+	      strcmp(ch3.name, "天津卫视4K") == 0);
+	CHECK("E-AC-3 no/hd", ch3.no == 9002 && ch3.hd == 1);
+	CHECK("E-AC-3 ac3 + 4K cat",
+	      ch3.ac3 == 1 && strcmp(ch3.cats, "4K") == 0);
+	CHECK("ac3 for group hit (E-AC-3)",
+	      epg_ac3_for_group(inet_addr("225.1.1.3"), 5000) == 1);
+	CHECK("ac3 for group hit (AC-3)",
+	      epg_ac3_for_group(inet_addr("225.1.1.2"), 5000) == 1);
+	CHECK("ac3 for group miss (plain HD)",
+	      epg_ac3_for_group(inet_addr("225.1.1.1"), 5000) == 0);
 
 	const struct epg_prog *progs;
 	n = epg_programs("1346060", &progs);
