@@ -148,7 +148,8 @@ int main(void)
 		usleep(100000);
 	}
 	CHECK("auth chain ok", st.ok);
-	CHECK("channel table merged", epg_refresh_channels(&st) == 3);
+	/* epg7-merged + 2 ottauth-only leftovers + hand-verified static ch */
+	CHECK("channel table merged", epg_refresh_channels(&st) == 4);
 
 	CHECK("tvod url bad pid", epg_tvod_play_url("424242", "pb-1", 1000,
 						    2000, cmd, sizeof(cmd)) == -1);
